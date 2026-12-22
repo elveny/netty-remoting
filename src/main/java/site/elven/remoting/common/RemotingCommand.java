@@ -1,7 +1,7 @@
 package site.elven.remoting.common;
 
-import com.alibaba.fastjson2.JSON;
-import com.alibaba.fastjson2.annotation.JSONField;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import io.netty.buffer.ByteBuf;
 
 import java.nio.ByteBuffer;
@@ -13,11 +13,20 @@ public class RemotingCommand {
     public static final int RPC_TYPE = 0;   // 0: request, 1: response
     public static final int RPC_ONEWAY = 1; // 0: not oneway, 1: oneway
 
+    /**
+     * Gson 实例，线程安全，全局共享。
+     * disableHtmlEscaping：避免 < > & 等被转义成 \u003c 等，协议里 remark 可能包含这些字符。
+     * Gson 默认忽略 transient 字段，所以 body 不会被序列化到 header JSON。
+     */
+    private static final Gson GSON = new GsonBuilder()
+            .disableHtmlEscaping()
+            .create();
+
     private int code;
     private int opaque;
     private int flag;
     private Map<String, String> extFields;
-    @JSONField(serialize = false)
+    /** 二进制载荷，transient 确保 GSON 不把它放进 header JSON，单独走帧尾 */
     private transient byte[] body;
 
     public static RemotingCommand createRequestCommand(int code, Map<String, String> extFields) {
@@ -53,7 +62,7 @@ public class RemotingCommand {
 
     /** 帧格式: [4B totalLength][4B headerLen][header JSON][body] */
     public ByteBuffer encode() {
-        byte[] headerData = JSON.toJSONString(this).getBytes(StandardCharsets.UTF_8);
+        byte[] headerData = GSON.toJson(this).getBytes(StandardCharsets.UTF_8);
         int bodyLen = body == null ? 0 : body.length;
         int totalLength = 4 + headerData.length + bodyLen;
         ByteBuffer buf = ByteBuffer.allocate(4 + totalLength);
@@ -71,11 +80,13 @@ public class RemotingCommand {
         int headerLength = frame.readInt();
         if (headerLength < 0 || headerLength > frame.readableBytes()) {
             throw new IllegalStateException(
-                    "invalid headerLength " + headerLength + ", readable " + frame.readableBytes());
+                    "invalid headerLength " + headerLength
+                            + ", readable " + frame.readableBytes());
         }
         byte[] headerData = new byte[headerLength];
         frame.readBytes(headerData);
-        RemotingCommand cmd = JSON.parseObject(new String(headerData, StandardCharsets.UTF_8), RemotingCommand.class);
+        RemotingCommand cmd = GSON.fromJson(
+                new String(headerData, StandardCharsets.UTF_8), RemotingCommand.class);
         int bodyLength = frame.readableBytes();
         if (bodyLength > 0) {
             byte[] body = new byte[bodyLength];
