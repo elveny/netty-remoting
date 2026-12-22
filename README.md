@@ -22,6 +22,7 @@
 - `preConnect` / `preConnectAll` 显式预热连接；同一地址并发建连由 `connectingTables` 去重
 - `callbackExecutor` 配置化（线程数 + 队列容量），有界队列 + 拒绝时降级同步执行，callback 不丢失、信号量不泄漏
 - `maxFrameLength` 可配置（公共配置，server / client 共享）
+- 公共配置收拢到 `NettyRemotingConfig` 父类，server / client 差异化字段留在子类
 - `SimpleRemotingClient` 门面：单 server 场景构造时绑定默认地址，调用时无需传 `addr`
 
 ---
@@ -90,7 +91,9 @@ netty-remoting/
 mvn -q clean package
 ```
 
-依赖：**Netty 4.2.x**（使用 `MultiThreadIoEventLoopGroup` + `NioIoHandler` 的新 API）、fastjson2、slf4j。
+依赖：**Netty 4.2.x**（使用 `MultiThreadIoEventLoopGroup` + `NioIoHandler` 的新 API）、Gson 2.11+、slf4j。
+
+**为什么用 Gson 而不是 fastjson2**：fastjson2 2.0.66 在 JDK 17+ 上会因 `sun.misc.Unsafe::arrayBaseOffset` 调用触发 "terminally deprecated" 警告，且该问题在 fastjson2 上游尚未修复。Gson 无此问题，性能差异在本框架场景（header JSON 几百字节）下可忽略。
 
 ---
 
@@ -487,13 +490,13 @@ public class ReconnectRequestProcessor implements NettyRequestProcessor {
 | 常量 | 值 | 用途 |
 |---|---|---|
 | `REQUEST_RECONNECT` | 2001 | 服务端要求客户端断开并重连 |
-| `HEARTBEAT` | 2002 | 心跳（预留） |
+| `HEARTBEAT` | 2002 | 心跳 |
 
 ### 注意
 
 - **同一进程内 client 和 server 双向通信时，各自有独立的 `responseTable` 和 `processorTable`**，`opaque` 空间由静态 `RequestIdGenerator` 全局递增，不会冲突。
 - **server 推送后需要确保响应写完再关闭/复用 channel**：示例中用 `eventLoop().schedule()` 延迟 300-500ms，业务侧可根据 channel 负载调整。
-- **不要在 EventLoop 线程里调 `invokeSync`**：`waitResponse` 是 `CountDownLatch.await(timeoutMillis)`，会阻塞 EventLoop 整整 `timeoutMillis`。框架在 `invokeSync` 入口做了 `channel.eventLoop().inEventLoop()` 检查，误用会立刻抛 `IllegalStateException`。**用 `invokeAsync` 替代**——`TriggerReconnectProcessor` 早期版本就是因为这个问题导致 `responseFuture is null, opaque=1` 的诡异报错。
+- **不要在 EventLoop 线程里调 `invokeSync`**：`waitResponse` 是 `CountDownLatch.await(timeoutMillis)`，会阻塞 EventLoop 整整 `timeoutMillis`。框架在 `invokeSync` 入口做了 `channel.eventLoop().inEventLoop()` 检查，误用会立刻抛 `IllegalStateException`。**用 `invokeAsync` 替代**。
 - **server 推送请求也会占用 server 自己的 `semaphoreAsync`**：与 client 的 `semaphoreAsync` 是不同实例，互不影响。server 侧也有 `scanResponseTable` 定时扫描，超时请求会被清理并释放配额。
 
 ---
@@ -510,7 +513,7 @@ public class ReconnectRequestProcessor implements NettyRequestProcessor {
 
 - `totalLength` 由 `LengthFieldBasedFrameDecoder` 处理，解决 TCP 粘包/拆包
 - `headerLen` 让解码器先读 JSON 头，剩余字节作为 `body` 原样交给业务
-- `header JSON` 序列化整个 `RemotingCommand`（除 body 外）
+- `header JSON` 用 Gson 序列化整个 `RemotingCommand`（除 body 外），`disableHtmlEscaping()` 避免 `< > &` 被转义
 - 帧最大长度由 `NettyRemotingConfig.maxFrameLength` 决定（默认 8MB），超过会被 `LengthFieldBasedFrameDecoder` 拒绝
 
 ### RemotingCommand 字段
@@ -521,7 +524,11 @@ public class ReconnectRequestProcessor implements NettyRequestProcessor {
 | `opaque` | int | 请求 ID，异步响应匹配键；进程内唯一，不需要跨机器唯一 |
 | `flag` | int | bit0: 0=request / 1=response；bit1: 0=非单向 / 1=单向 |
 | `extFields` | Map | 可扩展头，如 `remark` |
-| `body` | byte[] | 业务载荷，框架不解析；标有 `@JSONField(serialize = false)`，不会进 header JSON |
+| `body` | byte[] | 业务载荷，框架不解析；`transient` 字段，Gson 默认不序列化到 header JSON |
+
+### 为什么用 Gson 而不是 fastjson2
+
+fastjson2 2.0.66 在 JDK 17+ 上调用 `sun.misc.Unsafe::arrayBaseOffset`（内部用于加速 `BigInteger` 等类型的反射访问），触发 JDK 的 "terminally deprecated" 警告。该问题在 fastjson2 上游尚未修复（GitHub issue #3996 / #3558 仍开放）。Gson 无此问题，且本框架每个 RPC 只有几百字节的 header JSON 走序列化，性能差异可忽略。
 
 ### 为什么 opaque 用 AtomicInteger 而不是雪花算法
 
@@ -531,7 +538,7 @@ public class ReconnectRequestProcessor implements NettyRequestProcessor {
 
 雪花算法还有真实的运维成本：需要分配并持久化 `workerId` / `datacenterId`，需要处理时钟回拨（NTP 校时、虚拟机迁移会触发），需要监控时钟健康。这些代价是为了"全局唯一"，而 `opaque` 不需要全局唯一。另外 `opaque` 是 `int`，改成 `long` 后 JSON 序列化对老客户端/老服务端不兼容，必须双端同步升级。
 
-如果业务需要链路追踪 ID，正确做法是**新增一个 `traceId` 字段**而不是替换 `opaque`，两者职责分离。
+如果业务需要链路追踪 ID，正确做法是新增一个 `traceId` 字段而不是替换 `opaque`，两者职责分离。
 
 ---
 
@@ -679,6 +686,15 @@ server 和 client 都可能主动向对端发请求，`responseTable` 里的 `Re
 
 shutdown 时 `clearResponseTable()` 会清理剩余的在途请求，给 callback 最后一次执行机会。如果 shutdown 时有在途请求，会打 warn 日志提示"优雅停机流程缺了等待在途请求完成这一步"。
 
+### 12. 公共配置父类：NettyRemotingConfig
+
+server 和 client 共用的框架层配置收拢到 `NettyRemotingConfig`：
+
+- `maxFrameLength`（帧最大长度）
+- `callbackThreads` / `callbackQueueCapacity`（callbackExecutor 配置）
+
+`NettyRemotingAbstract` 构造改为接收 `NettyRemotingConfig`——未来新增框架层通用配置只改一处，不需要同步修改 server/client 两套构造。server/client 差异化的字段（端口、worker 线程数、连接超时等）留在各自的子类。
+
 ---
 
 ## 配置项
@@ -687,8 +703,8 @@ shutdown 时 `clearResponseTable()` 会清理剩余的在途请求，给 callbac
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `maxFrameLength` | 8MB | 帧解码器允许的最大帧长度，**建议两端设相同值**；必填 `> 8` |
-| `callbackThreads` | 16 | callbackExecutor 线程数 |
+| `maxFrameLength` | 8MB | 帧解码器允许的最大帧长度，**建议两端设相同值**；必须 `> 8` |
+| `callbackThreads` | 16 | callbackExecutor 线程数；必须 `> 0` |
 | `callbackQueueCapacity` | 1024 | callbackExecutor 队列容量；`<=0` 表示无界 |
 
 ### Server 专属（`NettyServerConfig extends NettyRemotingConfig`）
@@ -769,3 +785,6 @@ shutdown 时 `clearResponseTable()` 会清理剩余的在途请求，给 callbac
 - **`invokeAsyncImpl` 不能改成 `finally` 释放信号量**——异步调用方法退出时请求还在路上，`finally` 释放会让限流失效。信号量必须绑定到 `ResponseFuture` 的终止事件。
 - **`startResponseTableScanner()` 在 server 和 client 的 `start()` 里都要调用**。如果业务自行扩展了新的 `RemotingServer` / `RemotingClient` 子类，别忘了在 `start()` 里调用它，否则 `responseTable` 里的超时项永远不会被清理。
 - **Netty 版本要求 4.2.x**。实现使用 `MultiThreadIoEventLoopGroup` + `NioIoHandler.newFactory()` 替换了 4.1 的 `NioEventLoopGroup`；`SO_KEEPALIVE` 等连接级选项放在 `childOption()` 里而不是 `option()` 里。
+- **Gson 序列化必须配 `disableHtmlEscaping()`**。否则 `extFields` 里包含 `<`、`>`、`&` 时会被转义成 `\u003c` 等，header JSON 体积膨胀且与原值不匹配。
+- **`body` 字段的 `transient` 关键字不要删**。Gson 靠这个关键字判断是否跳过序列化——删了之后 `body` 会同时出现在 header JSON 和帧尾，传输量翻倍且二进制内容会以 UTF-8 编码损坏。
+- **Gson 反序列化按字段名匹配**。如果将来改字段名，需要加 `@SerializedName("oldName")` 保持协议兼容。这与 fastjson2 的 `@JSONField(name=...)` 语义等价。
